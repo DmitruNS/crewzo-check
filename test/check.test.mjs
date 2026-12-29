@@ -60,7 +60,7 @@ function network(page, dns = {}) {
       if (entry.CNAME) Answer.push({ name, type: 5, TTL: 300, data: entry.CNAME + '.' });
       const code = type === 'A' ? 1 : 28;
       for (const data of entry[type] || []) Answer.push({ name: entry.CNAME || name, type: code, TTL: 60, data });
-      const body = { Status: entry.Status ?? 0, Answer: Answer.length ? Answer : undefined };
+      const body = { Status: entry[`Status${type}`] ?? entry.Status ?? 0, Answer: Answer.length ? Answer : undefined };
       return new Response(JSON.stringify(body), { headers: { 'Content-Type': 'application/dns-json' } });
     }
     hosts.push(url.hostname);
@@ -140,6 +140,8 @@ test('shopifyHostCheck: every A and AAAA answer has to be Shopify; DNS failures 
     [{ A: ['18.172.1.1'], AAAA: [], CNAME: 'ingress.olympus.gymsharkapps.io' }, 'other'],
     [{ Status: 3 }, 'dns_error'],
     [{ Status: 2 }, 'dns_error'],
+    [{ A: ['23.227.38.65'], StatusAAAA: 2 }, 'dns_error'],
+    [{ AAAA: ['2620:127:f00f:5::'], StatusA: 2 }, 'dns_error'],
     [{ A: [], AAAA: [] }, 'dns_error'],
     [{ httpStatus: 503 }, 'dns_error'],
     [{ throws: true }, 'dns_error'],
@@ -186,7 +188,7 @@ test('allowlist: a *.myshopify.com store and a custom domain on Shopify are chec
 });
 
 test('allowlist: a store whose DNS fails is unreachable and not requested', async () => {
-  for (const entry of [{ Status: 3 }, { httpStatus: 500 }, { throws: true }]) {
+  for (const entry of [{ Status: 3 }, { httpStatus: 500 }, { throws: true }, { A: ['23.227.38.65'], StatusAAAA: 2 }]) {
     const net = network(() => assert.fail('no page'), { 'gone.example.org': entry });
     const r = await check('gone.example.org', net);
     assert.equal(r.status, 'unreachable', JSON.stringify(entry));
