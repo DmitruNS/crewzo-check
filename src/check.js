@@ -127,10 +127,113 @@ async function readUntilFound(response) {
   return text;
 }
 
-/** Fetches https://<host>/ following at most MAX_REDIRECTS redirects to public https hosts. */
+// Only Shopify storefronts are fetched. Before every request (and every redirect) the host is
+// resolved over DNS-over-HTTPS, and every A and AAAA answer has to be a Shopify address:
+// - IPv4 23.227.38.0/24: Shopify's help page for connecting a domain gives A 23.227.38.65 and says
+//   the last number can differ (23.227.38.32 as an example; 23.227.38.36 and .65 to .74 are listed).
+//   https://help.shopify.com/en/manual/domains/add-a-domain/connecting-domains/connect-domain-manual
+//   https://help.shopify.com/en/manual/domains/domains-terminology
+// - IPv6 2620:127:f000::/44: Shopify gives AAAA 2620:0127:f00f:5:: (same pages); the /44 is
+//   Shopify's ARIN allocation SHOPIFY-V6-2 (https://rdap.arin.net/registry/ip/2620:127:f00f:5::).
+// *.myshopify.com and custom domains with CNAME shops.myshopify.com resolve into these ranges too.
+// Anything else is answered as not_shopify without a request to the host. Private, loopback,
+// link-local, CGNAT and unique-local addresses are refused again by an explicit check.
+export const DOH_URL = 'https://cloudflare-dns.com/dns-query';
+
+export function parseIPv4(s) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(s);
+  if (!m) return null;
+  const o = m.slice(1).map(Number);
+  return o.every((n) => n <= 255) ? o : null;
+}
+
+export function parseIPv6(s) {
+  if (typeof s !== 'string' || !/^[0-9a-f:.]+$/i.test(s)) return null;
+  const parts = s.split('::');
+  if (parts.length > 2) return null;
+  const side = (x) => (x === '' ? [] : x.split(':'));
+  let head = side(parts[0]);
+  let tail = parts.length === 2 ? side(parts[1]) : [];
+  const toGroups = (arr) => {
+    const out = [];
+    for (const g of arr) {
+      const v4 = g.includes('.') ? parseIPv4(g) : null;
+      if (v4) out.push((v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]);
+      else if (/^[0-9a-f]{1,4}$/i.test(g)) out.push(parseInt(g, 16));
+      else return null;
+    }
+    return out;
+  };
+  head = toGroups(head);
+  tail = toGroups(tail);
+  if (!head || !tail) return null;
+  const fill = 8 - head.length - tail.length;
+  if (parts.length === 1 ? fill !== 0 : fill < 1) return null;
+  return [...head, ...Array(parts.length === 2 ? fill : 0).fill(0), ...tail];
+}
+
+export function isPrivateAddress(type, data) {
+  if (type === 'A') {
+    const o = parseIPv4(data);
+    if (!o) return true;
+    const [a, b] = o;
+    return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || a >= 224;
+  }
+  const g = parseIPv6(data);
+  if (!g) return true;
+  const zeroHead = g.slice(0, 5).every((x) => x === 0);
+  return (zeroHead && g[5] === 0 && g[6] === 0) || // :: and ::1
+    (zeroHead && g[5] === 0xffff) || // IPv4-mapped
+    (g[0] & 0xfe00) === 0xfc00 || // unique local fc00::/7
+    (g[0] & 0xffc0) === 0xfe80 || // link-local fe80::/10
+    (g[0] & 0xff00) === 0xff00; // multicast
+}
+
+export function isShopifyAddress(type, data) {
+  if (isPrivateAddress(type, data)) return false;
+  if (type === 'A') {
+    const o = parseIPv4(data);
+    return !!o && o[0] === 23 && o[1] === 227 && o[2] === 38;
+  }
+  const g = parseIPv6(data);
+  return !!g && g[0] === 0x2620 && g[1] === 0x0127 && (g[2] & 0xfff0) === 0xf000;
+}
+
+async function resolve(host, type, fetchImpl) {
+  const res = await fetchImpl(`${DOH_URL}?name=${encodeURIComponent(host)}&type=${type}`, {
+    headers: { Accept: 'application/dns-json' },
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  });
+  if (!res.ok) return null;
+  const d = await res.json();
+  if (d.Status === 3) return [];
+  if (d.Status !== 0) return null;
+  const want = type === 'A' ? 1 : 28;
+  return (d.Answer || []).filter((a) => a.type === want).map((a) => a.data);
+}
+
+/** 'shopify' when every address of the host is a Shopify address, 'other' when not, 'dns_error' when unknown. */
+export async function shopifyHostCheck(host, fetchImpl = fetch) {
+  let a, aaaa;
+  try {
+    [a, aaaa] = await Promise.all([resolve(host, 'A', fetchImpl), resolve(host, 'AAAA', fetchImpl)]);
+  } catch {
+    return 'dns_error';
+  }
+  if (a === null || aaaa === null) return 'dns_error';
+  if (a.length + aaaa.length === 0) return 'dns_error';
+  const ok = a.every((x) => isShopifyAddress('A', x)) && aaaa.every((x) => isShopifyAddress('AAAA', x));
+  return ok ? 'shopify' : 'other';
+}
+
+/** Fetches https://<host>/ following at most MAX_REDIRECTS redirects, each to a Shopify host. */
 export async function fetchStorefront(host, fetchImpl = fetch) {
   let url = `https://${host}/`;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    const check = await shopifyHostCheck(new URL(url).hostname, fetchImpl);
+    if (check === 'other') return { error: 'not_shopify', final_host: new URL(url).hostname };
+    if (check !== 'shopify') return { error: 'unreachable' };
     const res = await fetchImpl(url, {
       redirect: 'manual',
       headers: { 'User-Agent': USER_AGENT, Accept: 'text/html' },
@@ -214,12 +317,13 @@ export async function handle(request, env, ctx, deps = {}) {
   } catch {
     page = { error: 'unreachable' };
   }
-  const body = page.error
-    ? { status: 'unreachable', store, script_tags: [] }
-    : { store, final_host: page.final_host, ...classify(page.html) };
+  let body;
+  if (page.error === 'not_shopify') body = { store, final_host: page.final_host, status: 'not_shopify', script_tags: [] };
+  else if (page.error) body = { status: 'unreachable', store, script_tags: [] };
+  else body = { store, final_host: page.final_host, ...classify(page.html) };
   body.checked_at = new Date().toISOString();
 
-  if (cache && !page.error) {
+  if (cache && body.status !== 'unreachable') {
     const stored = new Response(JSON.stringify(body), {
       headers: { 'Content-Type': 'application/json', 'Cache-Control': `max-age=${CACHE_SECONDS}` },
     });

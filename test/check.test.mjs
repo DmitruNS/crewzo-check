@@ -7,7 +7,11 @@ import {
   extractScriptTags,
   classify,
   handle,
+  isPrivateAddress,
+  isShopifyAddress,
+  shopifyHostCheck,
   ALLOWED_ORIGIN,
+  DOH_URL,
   MAX_REDIRECTS,
 } from '../src/check.js';
 
@@ -30,6 +34,43 @@ const SHOP_PAGE = `<html><head><script src="//cdn.shopify.com/x.js"></script><sc
   };
 })();</script></head></html>`;
 
+// Shopify addresses from help.shopify.com (A 23.227.38.65, .32, .74) and the live DoH answers of 29.12.2026.
+const SHOPIFY_A = ['23.227.38.65'];
+const SHOPIFY_AAAA = ['2620:127:f00f:5::'];
+
+/**
+ * A fake network: DNS-over-HTTPS answers come from `dns` (name -> { A, AAAA, CNAME, Status }),
+ * names not in the table resolve to a Shopify address; every other request goes to `page`.
+ * `hosts` lists the hosts that got a page request, `names` the names that were resolved.
+ */
+function network(page, dns = {}) {
+  const hosts = [];
+  const names = [];
+  const fetch = async (input, init = {}) => {
+    const url = new URL(typeof input === 'string' ? input : input.url);
+    if (url.href.startsWith(DOH_URL + '?')) {
+      assert.equal(new Headers(init.headers).get('Accept'), 'application/dns-json');
+      const name = url.searchParams.get('name');
+      const type = url.searchParams.get('type');
+      names.push(`${name} ${type}`);
+      const entry = dns[name] || { A: SHOPIFY_A, AAAA: SHOPIFY_AAAA };
+      if (entry.httpStatus) return new Response('error', { status: entry.httpStatus });
+      if (entry.throws) throw new Error('doh down');
+      const Answer = [];
+      if (entry.CNAME) Answer.push({ name, type: 5, TTL: 300, data: entry.CNAME + '.' });
+      const code = type === 'A' ? 1 : 28;
+      for (const data of entry[type] || []) Answer.push({ name: entry.CNAME || name, type: code, TTL: 60, data });
+      const body = { Status: entry.Status ?? 0, Answer: Answer.length ? Answer : undefined };
+      return new Response(JSON.stringify(body), { headers: { 'Content-Type': 'application/dns-json' } });
+    }
+    hosts.push(url.hostname);
+    return page(url, init);
+  };
+  return { fetch, hosts, names };
+}
+const shop = () => network(async () => htmlRes(SHOP_PAGE));
+const check = async (store, net, env = {}) => (await handle(req(store), env, null, { fetch: net.fetch, cache: null })).json();
+
 test('normalizeStore accepts public hosts in any common form', () => {
   assert.equal(normalizeStore('Store.COM'), 'store.com');
   assert.equal(normalizeStore(' https://www.store.com/products/x?y=1 '), 'www.store.com');
@@ -40,18 +81,132 @@ test('normalizeStore accepts public hosts in any common form', () => {
 test('normalizeStore rejects what is not a public hostname', () => {
   for (const bad of ['', 'localhost', 'http://localhost:8080', '127.0.0.1', '10.0.0.1', '[::1]',
     'store.com:8443', 'user:pw@store.com', 'ftp://store.com', 'printer.local', 'a..b.com',
-    '-bad.com', 'x.internal', 'javascript:alert(1)', 'nodots', 'a.b.123', 'x'.repeat(301)]) {
+    '-bad.com', 'x.internal', 'javascript:alert(1)', 'nodots', 'a.b.123', 'x'.repeat(301),
+    // Other spellings of 127.0.0.1 that URL parsing turns into an IP address.
+    '0x7f.1', '0x7f000001', '2130706433', '017700000001', '127.1', '[::ffff:7f00:1]', '[::ffff:127.0.0.1]']) {
     assert.equal(normalizeStore(bad), null, bad);
   }
   assert.equal(normalizeStore(undefined), null);
 });
 
-test('extractScriptTags reads asyncLoad urls and unwraps the Shopify CDN proxy', () => {
-  const tags = extractScriptTags(SHOP_PAGE);
-  assert.deepEqual(tags.map((t) => [t.host, t.via]), [
-    ['app.example.com', null],
-    ['web.example.net', 'cdn.shopify.com'],
-  ]);
+test('IP spellings of loopback are refused with 400 and no request at all', async () => {
+  for (const s of ['0x7f.1', '2130706433', '127.1', '[::ffff:7f00:1]']) {
+    const net = network(() => assert.fail('no page'));
+    const r = await handle(req(s), {}, null, { fetch: net.fetch, cache: null });
+    assert.equal(r.status, 400, s);
+    assert.deepEqual([net.names.length, net.hosts.length], [0, 0], s);
+  }
+});
+
+test('isShopifyAddress: only 23.227.38.0/24 and 2620:127:f000::/44', () => {
+  for (const ip of ['23.227.38.0', '23.227.38.32', '23.227.38.65', '23.227.38.74', '23.227.38.255']) {
+    assert.equal(isShopifyAddress('A', ip), true, ip);
+  }
+  for (const ip of ['23.227.37.255', '23.227.39.0', '23.227.32.1', '18.172.1.1', '127.0.0.1', '10.0.0.1', '', '23.227.38', '23.227.38.256']) {
+    assert.equal(isShopifyAddress('A', ip), false, ip);
+  }
+  for (const ip of ['2620:127:f00f:5::', '2620:0127:f00f:e::', '2620:127:f000::', '2620:127:f00f:ffff:ffff:ffff:ffff:ffff']) {
+    assert.equal(isShopifyAddress('AAAA', ip), true, ip);
+  }
+  for (const ip of ['2620:127:f010::', '2620:127:efff::', '2620:128:f00f:5::', '::1', '::', 'fd00::1', 'fe80::1',
+    '::ffff:23.227.38.65', '2620:127:f00f:5::1::', 'zz::1']) {
+    assert.equal(isShopifyAddress('AAAA', ip), false, ip);
+  }
+});
+
+test('isPrivateAddress: loopback, private, link-local, CGNAT, multicast, ULA, mapped', () => {
+  for (const ip of ['0.0.0.0', '10.1.2.3', '127.0.0.1', '169.254.169.254', '172.16.0.1', '172.31.255.255',
+    '192.168.1.1', '100.64.0.1', '100.127.255.255', '224.0.0.1', '255.255.255.255', 'bad']) {
+    assert.equal(isPrivateAddress('A', ip), true, ip);
+  }
+  for (const ip of ['172.15.0.1', '172.32.0.1', '100.63.0.1', '100.128.0.1', '23.227.38.65', '8.8.8.8']) {
+    assert.equal(isPrivateAddress('A', ip), false, ip);
+  }
+  for (const ip of ['::', '::1', '::ffff:127.0.0.1', '::ffff:7f00:1', 'fc00::1', 'fd12:3456::1', 'fe80::1', 'ff02::1', 'bad']) {
+    assert.equal(isPrivateAddress('AAAA', ip), true, ip);
+  }
+  for (const ip of ['2620:127:f00f:5::', '2001:4860:4860::8888']) {
+    assert.equal(isPrivateAddress('AAAA', ip), false, ip);
+  }
+});
+
+test('shopifyHostCheck: every A and AAAA answer has to be Shopify; DNS failures are unknown', async () => {
+  const cases = [
+    [{ A: ['23.227.38.74'], AAAA: ['2620:127:f00f:e::'], CNAME: 'shops.myshopify.com' }, 'shopify'],
+    [{ A: ['23.227.38.32'], AAAA: [] }, 'shopify'],
+    [{ A: [], AAAA: ['2620:127:f00f:5::'] }, 'shopify'],
+    [{ A: ['23.227.38.65', '18.172.1.1'], AAAA: [] }, 'other'],
+    [{ A: ['23.227.38.65'], AAAA: ['fd00::1'] }, 'other'],
+    [{ A: ['18.172.1.1'], AAAA: [], CNAME: 'ingress.olympus.gymsharkapps.io' }, 'other'],
+    [{ Status: 3 }, 'dns_error'],
+    [{ Status: 2 }, 'dns_error'],
+    [{ A: [], AAAA: [] }, 'dns_error'],
+    [{ httpStatus: 503 }, 'dns_error'],
+    [{ throws: true }, 'dns_error'],
+  ];
+  for (const [entry, want] of cases) {
+    const net = network(() => assert.fail('no page'), { 'h.example.com': entry });
+    assert.equal(await shopifyHostCheck('h.example.com', net.fetch), want, JSON.stringify(entry));
+    assert.deepEqual(net.names.sort(), ['h.example.com A', 'h.example.com AAAA']);
+  }
+});
+
+test('allowlist: hosts that resolve outside Shopify get not_shopify without a request to the host', async () => {
+  const dns = {
+    '127.0.0.1.nip.io': { A: ['127.0.0.1'] },
+    '169.254.169.254.nip.io': { A: ['169.254.169.254'] },
+    '10.0.0.1.nip.io': { A: ['10.0.0.1'] },
+    '100.64.0.1.nip.io': { A: ['100.64.0.1'] },
+    'localtest.me': { A: ['127.0.0.1'], AAAA: ['::1'] },
+    'ula.example.com': { AAAA: ['fd00::1'] },
+    'ipv6-local.example.com': { AAAA: ['fe80::1'] },
+    'mixed.example.com': { A: ['23.227.38.65', '10.0.0.1'] },
+    'example.com': { A: ['93.184.215.14'], AAAA: ['2606:2800:21f:cb07:6820:80da:af6b:8b2c'] },
+  };
+  for (const store of Object.keys(dns)) {
+    const net = network(() => assert.fail(`page request to ${store}`), dns);
+    const r = await check(store, net);
+    assert.deepEqual([r.status, r.final_host, r.script_tags.length], ['not_shopify', store, 0], store);
+    assert.equal(net.hosts.length, 0, store);
+  }
+});
+
+test('allowlist: a *.myshopify.com store and a custom domain on Shopify are checked', async () => {
+  const dns = {
+    'demo-store.myshopify.com': { A: ['23.227.38.74'], AAAA: ['2620:127:f00f:e::'], CNAME: 'shops.myshopify.com' },
+    'www.store.rs': { A: ['23.227.38.74'], AAAA: ['2620:127:f00f:e::'], CNAME: 'shops.myshopify.com' },
+    'store.rs': { A: ['23.227.38.32'] },
+  };
+  for (const store of Object.keys(dns)) {
+    const net = network(async () => htmlRes(SHOP_PAGE), dns);
+    const r = await check(store, net);
+    assert.deepEqual([r.status, r.final_host, r.script_tags.length], ['ok', store, 2], store);
+    assert.deepEqual(net.hosts, [store]);
+  }
+});
+
+test('allowlist: a store whose DNS fails is unreachable and not requested', async () => {
+  for (const entry of [{ Status: 3 }, { httpStatus: 500 }, { throws: true }]) {
+    const net = network(() => assert.fail('no page'), { 'gone.example.org': entry });
+    const r = await check('gone.example.org', net);
+    assert.equal(r.status, 'unreachable', JSON.stringify(entry));
+    assert.equal(net.hosts.length, 0);
+  }
+});
+
+test('allowlist: every redirect target is resolved first; a target outside Shopify is not requested', async () => {
+  const dns = {
+    'store.com': { A: ['23.227.38.65'] },
+    'www.store.com': { A: ['18.172.1.1'], CNAME: 'ingress.olympus.gymsharkapps.io' },
+    'rebind.example.com': { A: ['127.0.0.1'] },
+  };
+  for (const target of ['www.store.com', 'rebind.example.com']) {
+    const net = network(async (url) => new Response(null, { status: 301, headers: { Location: `https://${target}/` } }), dns);
+    const r = await check('store.com', net);
+    assert.deepEqual([r.status, r.final_host], ['not_shopify', target], target);
+    assert.deepEqual(net.hosts, ['store.com'], target);
+    assert.ok(net.names.includes(`${target} A`) && net.names.includes(`${target} AAAA`), target);
+  }
 });
 
 test('classify: password page, not Shopify, Shopify without script tags', () => {
@@ -62,11 +217,19 @@ test('classify: password page, not Shopify, Shopify without script tags', () => 
   assert.deepEqual([clean.status, clean.script_tags.length], ['ok', 0]);
 });
 
+test('extractScriptTags reads asyncLoad urls and unwraps the Shopify CDN proxy', () => {
+  const tags = extractScriptTags(SHOP_PAGE);
+  assert.deepEqual(tags.map((t) => [t.host, t.via]), [
+    ['app.example.com', null],
+    ['web.example.net', 'cdn.shopify.com'],
+  ]);
+});
+
 test('classify agrees with shopify-scripttag-check on its example pages', () => {
   // test/fixtures/*.html are the example pages of github.com/DmitruNS/shopify-scripttag-check.
-  const shop = classify(readFileSync(`${FIXTURES}storefront.html`, 'utf8'));
-  assert.equal(shop.status, 'ok');
-  assert.deepEqual(shop.script_tags.map((t) => t.host), ['cdn.reviews-app.example', 'widgets.chat-app.example']);
+  const page = classify(readFileSync(`${FIXTURES}storefront.html`, 'utf8'));
+  assert.equal(page.status, 'ok');
+  assert.deepEqual(page.script_tags.map((t) => t.host), ['cdn.reviews-app.example', 'widgets.chat-app.example']);
   assert.equal(classify(readFileSync(`${FIXTURES}password.html`, 'utf8')).status, 'password_protected');
 });
 
@@ -87,27 +250,29 @@ test('CORS: only https://crewzo.dev, preflight answered, wrong method and path r
   assert.equal(bad.status, 400);
 });
 
-test('redirects: followed to public https hosts, refused to IPs, http and ports, capped', async () => {
+test('redirects: followed to public https Shopify hosts, refused to IPs, http and ports, capped', async () => {
   const chain = (locs) => {
     let i = 0;
-    return async () => (i < locs.length ? new Response(null, { status: 301, headers: { Location: locs[i++] } }) : htmlRes(SHOP_PAGE));
+    return network(async () => (i < locs.length ? new Response(null, { status: 301, headers: { Location: locs[i++] } }) : htmlRes(SHOP_PAGE)));
   };
-  let r = await (await handle(req('store.com'), {}, null, { fetch: chain(['https://www.store.com/']), cache: null })).json();
+  let r = await check('store.com', chain(['https://www.store.com/']));
   assert.deepEqual([r.status, r.final_host, r.script_tags.length], ['ok', 'www.store.com', 2]);
-  for (const loc of ['https://127.0.0.1/', 'http://www.store.com/', 'https://www.store.com:8443/', 'https://printer.local/']) {
-    r = await (await handle(req('store.com'), {}, null, { fetch: chain([loc]), cache: null })).json();
+  for (const loc of ['https://127.0.0.1/', 'https://0x7f.1/', 'http://www.store.com/', 'https://www.store.com:8443/', 'https://printer.local/']) {
+    const net = chain([loc]);
+    r = await check('store.com', net);
     assert.equal(r.status, 'unreachable', loc);
+    assert.deepEqual(net.hosts, ['store.com'], loc);
   }
   const many = Array.from({ length: MAX_REDIRECTS + 1 }, (_, k) => `https://h${k}.store.com/`);
-  r = await (await handle(req('store.com'), {}, null, { fetch: chain(many), cache: null })).json();
+  r = await check('store.com', chain(many));
   assert.equal(r.status, 'unreachable');
-  r = await (await handle(req('store.com'), {}, null, { fetch: async () => htmlRes('gone', 404), cache: null })).json();
+  r = await check('store.com', network(async () => htmlRes('gone', 404)));
   assert.equal(r.status, 'unreachable');
-  r = await (await handle(req('store.com'), {}, null, { fetch: async () => { throw new Error('dns'); }, cache: null })).json();
+  r = await check('store.com', network(async () => { throw new Error('connect'); }));
   assert.equal(r.status, 'unreachable');
 });
 
-test('rate limit by IP returns 429 without fetching', async () => {
+test('rate limit by IP returns 429 without resolving or fetching', async () => {
   let key = null;
   const env = { RATE_LIMITER: { limit: async (o) => { key = o.key; return { success: false }; } } };
   const r = await handle(req('store.com'), env, null, { fetch: () => assert.fail('no fetch'), cache: null });
@@ -121,15 +286,17 @@ test('cache: second check of the same store is served from cache, failures are n
     match: async (k) => (store.has(k.url) ? new Response(store.get(k.url)) : undefined),
     put: async (k, v) => { store.set(k.url, await v.text()); },
   };
-  let calls = 0;
-  const f = async () => { calls++; return htmlRes(SHOP_PAGE); };
-  const a = await handle(req('store.com'), {}, null, { fetch: f, cache });
-  const b = await handle(req('https://STORE.com/x'), {}, null, { fetch: f, cache });
-  assert.deepEqual([a.headers.get('X-Check-Cache'), b.headers.get('X-Check-Cache'), calls], ['MISS', 'HIT', 1]);
+  const net = shop();
+  const a = await handle(req('store.com'), {}, null, { fetch: net.fetch, cache });
+  const b = await handle(req('https://STORE.com/x'), {}, null, { fetch: net.fetch, cache });
+  assert.deepEqual([a.headers.get('X-Check-Cache'), b.headers.get('X-Check-Cache'), net.hosts.length], ['MISS', 'HIT', 1]);
   assert.deepEqual(await b.json(), await a.json());
   const before = store.size;
-  await handle(req('down.example.org'), {}, null, { fetch: async () => htmlRes('x', 500), cache });
+  await handle(req('down.example.org'), {}, null, { fetch: network(async () => htmlRes('x', 500)).fetch, cache });
+  await handle(req('nxdomain.example.org'), {}, null, { fetch: network(() => assert.fail('no page'), { 'nxdomain.example.org': { Status: 3 } }).fetch, cache });
   assert.equal(store.size, before);
+  await handle(req('localtest.me'), {}, null, { fetch: network(() => assert.fail('no page'), { 'localtest.me': { A: ['127.0.0.1'] } }).fetch, cache });
+  assert.equal(store.size, before + 1);
 });
 
 test('reading stops at 2 MB on a page without asyncLoad', async () => {
@@ -137,7 +304,7 @@ test('reading stops at 2 MB on a page without asyncLoad', async () => {
   const big = new ReadableStream({
     pull(c) { pulled += 100_000; c.enqueue(new TextEncoder().encode('a'.repeat(100_000))); },
   });
-  const r = await (await handle(req('store.com'), {}, null, { fetch: async () => new Response(big, { status: 200 }), cache: null })).json();
+  const r = await check('store.com', network(async () => new Response(big, { status: 200 })));
   assert.equal(r.status, 'not_shopify');
   assert.ok(pulled <= 2_200_000, String(pulled));
 });
