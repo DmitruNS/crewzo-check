@@ -32,7 +32,7 @@ Nothing is written anywhere: no database, no logs of its own (Workers observabil
 
 ## Limits
 
-- Only requests from `https://crewzo.dev` are answered (`Access-Control-Allow-Origin: https://crewzo.dev`; any other `Origin`, or none, gets `403`).
+- A browser shows the answer only to pages on `https://crewzo.dev` (`Access-Control-Allow-Origin: https://crewzo.dev`). A request without that `Origin` header gets `403`. Any HTTP client can send that header, so the per-IP limit below is what protects the Worker from bulk use.
 - 10 checks per minute from one IP address, counted per Cloudflare location. Above that the answer is `429` with `Retry-After: 60`.
 - Only a public host name is accepted: no IP addresses, ports, user names, `localhost` or names under `local`, `internal`, `lan`, `home`, `test`, `invalid`, `example`, `onion`. The request always goes to `https://`.
 - At most 3 redirects, each to a public host over `https` without a port.
