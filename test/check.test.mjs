@@ -357,3 +357,110 @@ test('LoaderScan looks at each character a bounded number of times, whatever com
   for (const piece of piecesOf(plain, 16_384)) assert.equal(none.push(piece), false);
   assert.ok(none.scanned <= plain.length + 64 * 62, String(none.scanned));
 });
+
+// A page streamed in pieces of `size` bytes; `pulled()` tells how many bytes the reader asked for.
+const streamed = (page, size) => {
+  const bytes = new TextEncoder().encode(page);
+  let pulled = 0;
+  const body = new ReadableStream({
+    pull(c) {
+      if (pulled >= bytes.length) return c.close();
+      c.enqueue(bytes.subarray(pulled, pulled + size));
+      pulled += size;
+    },
+  });
+  return { body, pulled: () => pulled };
+};
+const CDN = '<html><head><script src="//cdn.shopify.com/x.js"></script>';
+const loaderOf = (host) => `function asyncLoad(){var urls=["https://${host}/a.js"];for(;;){}}`;
+
+test('reader reads past a start ASYNC_LOAD does not take and stops after the real loader', async () => {
+  // ASYNC_LOAD takes only "asyncLoad()" and "var urls" at most 400 characters after "{".
+  const notLoaders = {
+    'space in the parentheses': 'function asyncLoad( ) {var urls=["https://g.example.com/g.js"];',
+    'var urls 401 characters after {': `function asyncLoad(){${' '.repeat(401)}var urls=["https://f.example.com/f.js"];`,
+  };
+  for (const [name, first] of Object.entries(notLoaders)) {
+    const page = CDN + first + '<div>p</div>'.repeat(10_000) + loaderOf('a.example.com') + 'y'.repeat(1_500_000);
+    assert.deepEqual(classify(page).script_tags.map((t) => t.host), ['a.example.com'], name);
+    for (const size of [7, 4096, 16_384]) {
+      const s = streamed(page, size);
+      const r = await check('store.com', network(async () => new Response(s.body, { status: 200 })));
+      assert.deepEqual([r.status, r.script_tags.map((t) => t.host)], ['ok', ['a.example.com']], `${name}, ${size}`);
+      const end = page.indexOf(loaderOf('a.example.com')) + loaderOf('a.example.com').length;
+      assert.ok(s.pulled() < end + 2 * size, `${name}, ${size}: pulled ${s.pulled()}, loader ends at ${end}`);
+    }
+  }
+});
+
+test('LoaderScan: "var urls = [" 400 characters after "{" is the loader, 401 is not, cut anywhere', () => {
+  const at = (gap) => `function asyncLoad(){${'x'.repeat(gap)}var \n urls\t=\n [ "https://a.example.com/a.js" ] \n;`;
+  for (const size of [1, 2, 3, 7, 64, 65]) {
+    for (const [gap, loader] of [[399, true], [400, true], [401, false]]) {
+      const page = at(gap) + 'tail';
+      assert.equal(extractScriptTags(page) !== null, loader, `ASYNC_LOAD, gap ${gap}`);
+      const scan = new LoaderScan();
+      let seen = 0;
+      let doneAt = -1;
+      for (const piece of piecesOf(page, size)) {
+        seen += piece.length;
+        if (scan.push(piece)) { doneAt = seen; break; }
+      }
+      if (loader) {
+        assert.ok(doneAt >= at(gap).length && doneAt < at(gap).length + size, `${size}, gap ${gap}: done at ${doneAt}`);
+      } else {
+        assert.equal(doneAt, -1, `${size}, gap ${gap}`);
+      }
+    }
+    // A start within the first 400 characters of a false start is looked at too.
+    const nested = `function asyncLoad(){${'x'.repeat(300)}${at(300)}`;
+    const scan = new LoaderScan();
+    let seen = 0;
+    for (const piece of piecesOf(nested + 'tail', size)) {
+      seen += piece.length;
+      if (scan.push(piece)) break;
+    }
+    assert.ok(seen >= nested.length && seen < nested.length + size, `${size}, nested: done at ${seen}`);
+  }
+});
+
+test('a list that is not JSON: reading goes on, and the answer is the one for the whole page', async () => {
+  const page = CDN + 'function asyncLoad(){var urls=["https://a.example.com/a.js",];' + 'z'.repeat(100_000) +
+    '<form method="post" action="/password"><input type="password" name="password"></form></html>';
+  assert.equal(classify(page).status, 'password_protected');
+  for (const size of [7, 4096]) {
+    const s = streamed(page, size);
+    const r = await check('store.com', network(async () => new Response(s.body, { status: 200 })));
+    assert.equal(r.status, 'password_protected', String(size));
+  }
+});
+
+test('LoaderScan stays linear on long whitespace inside "var urls = [" and on many starts in one piece', () => {
+  const spaced = 'function asyncLoad(){var' + ' '.repeat(1_000_000) + 'urls' + '\n'.repeat(200_000) + '= [];';
+  assert.notEqual(extractScriptTags(spaced), null);
+  const scan = new LoaderScan();
+  let done = false;
+  for (const piece of piecesOf(spaced, 16_384)) if ((done = scan.push(piece))) break;
+  assert.equal(done, true);
+  assert.ok(scan.scanned <= 2 * spaced.length, `scanned ${scan.scanned} for ${spaced.length}`);
+  // 3 000 false starts in one piece and no "v" for 2 MB after them, then the loader. Looking for
+  // "var urls" past the first 400 characters of each start would cross those 2 MB 3 000 times:
+  // on 29.12.2026 that took 122 ms against 0.7 ms for a page of the same length without false starts
+  // (the scan as it is: 5.7 ms against 1.2 ms).
+  const starts = 'function asyncLoad(){ return 1; }'.concat('q'.repeat(500)).repeat(3_000);
+  const page = starts + 'w'.repeat(2_000_000) + SHOP_PAGE;
+  const plain = 'q'.repeat(starts.length) + 'w'.repeat(2_000_000) + SHOP_PAGE;
+  const median = (text) => {
+    const runs = [];
+    for (let i = 0; i < 3; i++) {
+      const scan = new LoaderScan();
+      const t0 = performance.now();
+      assert.equal(scan.push(text), true);
+      runs.push(performance.now() - t0);
+      assert.ok(scan.scanned <= 2 * text.length, `scanned ${scan.scanned} for ${text.length}`);
+    }
+    return runs.sort((a, b) => a - b)[1];
+  };
+  const [many, none] = [median(page), median(plain)];
+  assert.ok(many < 5 * none + 20, `${many.toFixed(1)} ms with false starts, ${none.toFixed(1)} ms without`);
+});

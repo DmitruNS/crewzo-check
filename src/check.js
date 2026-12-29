@@ -105,20 +105,36 @@ export function classify(html) {
   return { status: 'ok', script_tags: [] };
 }
 
-const LOADER_START = /function\s+asyncLoad\s*\(\s*\)\s*\{/;
-const LOADER_URLS = /var\s+urls\s*=\s*\[/;
+// The scan below mirrors ASYNC_LOAD piece by piece: the same start, "var urls = [" beginning at most
+// 400 characters after the loader's "{", then the first "]" followed by ";".
+const LOADER_START = /function\s+asyncLoad\s*\(\)\s*\{/;
+const LOADER_GAP = 400;
+const URLS_AT = /var\s+urls\s*=\s*\[/y;
+// "var urls = [" cut off by the end of what has arrived so far, from its "v" to the end.
+const URLS_CUT = /v(?:a(?:r(?:\s+(?:u(?:r(?:l(?:s\s*(?:=\s*)?)?)?)?)?)?)?)?$/y;
 const LOADER_END = /\]\s*;/;
-// ASYNC_LOAD allows up to 400 characters between the loader's "{" and "var urls"; a little more for the
-// whitespace around "=" and "[". Past that a "function asyncLoad() {" is not the loader.
-const LOADER_HEAD = 460;
 const OVERLAP = 64;
 
+/** Where "var urls = [" starts within the first 400 characters of `head`: 'cut' if it may still arrive. */
+function findUrls(head) {
+  const zone = head.length > LOADER_GAP + 1 ? head.slice(0, LOADER_GAP + 1) : head;
+  for (let at = zone.indexOf('v'); at !== -1; at = zone.indexOf('v', at + 1)) {
+    URLS_AT.lastIndex = at;
+    if (URLS_AT.test(head)) return { at, end: URLS_AT.lastIndex };
+    URLS_CUT.lastIndex = at;
+    if (URLS_CUT.test(head)) return { at, cut: true };
+  }
+  return head.length <= LOADER_GAP ? { cut: true } : null;
+}
+
 /**
- * Tells while the page is still arriving whether the asyncLoad block is complete, so reading can stop.
+ * Tells while the page is still arriving where the asyncLoad block ends, so reading can stop.
  * Each piece is looked at once (plus a 64-character overlap with the previous one), and the page is
  * never searched as a whole: searching a string grown with `+=` makes V8 copy all of it on every
- * search. Three steps: the start of the loader, then "var urls = [" within its first 460 characters
- * (a false start is dropped and the search goes on after it), then the "];" that closes the list.
+ * search. Three steps, the same as ASYNC_LOAD: "function asyncLoad() {", then "var urls = [" starting
+ * within the next 400 characters (otherwise this start is dropped and the search goes on after it),
+ * then the "];" that closes the list. A true answer only says where to look: the reader stops once
+ * ASYNC_LOAD itself reads the list from what has arrived.
  * `scanned` counts the characters searched, so tests can check that the work stays linear.
  */
 export class LoaderScan {
@@ -148,22 +164,25 @@ export class LoaderScan {
         text = text.slice(m.index + m[0].length);
       }
       if (this.state === 'urls') {
-        this.head += text;
-        const window = this.head.slice(0, LOADER_HEAD);
-        this.scanned += window.length;
-        const u = LOADER_URLS.exec(window);
-        if (u) {
+        const head = this.head + text;
+        const u = findUrls(head);
+        if (u && !u.cut) {
+          this.scanned += u.end;
           this.state = 'end';
-          text = this.head.slice(u.index + u[0].length);
           this.head = '';
-        } else if (this.head.length >= LOADER_HEAD) {
-          // Not the loader: look for the next start in what came after it.
-          this.state = 'start';
-          text = this.head;
-          this.head = '';
-          continue;
-        } else {
+          text = head.slice(u.end);
+        } else if (u) {
+          // Wait for more. A cut-off "var urls =" keeps one space for each run of whitespace.
+          this.scanned += head.length;
+          this.head = u.at === undefined ? head : head.slice(0, u.at) + head.slice(u.at).replace(/\s+/g, ' ');
           return false;
+        } else {
+          // Not the loader: look for the next start in what came after its "{".
+          this.scanned += LOADER_GAP + 1;
+          this.state = 'start';
+          this.head = '';
+          text = head;
+          continue;
         }
       }
       if (this.state === 'end') {
@@ -185,6 +204,7 @@ async function readUntilFound(response) {
   const decoder = new TextDecoder();
   const scan = new LoaderScan();
   const parts = [];
+  let watching = true;
   let bytes = 0;
   for (;;) {
     const { done, value } = await reader.read();
@@ -192,7 +212,17 @@ async function readUntilFound(response) {
     bytes += value.byteLength;
     const piece = decoder.decode(value, { stream: true });
     parts.push(piece);
-    if (scan.push(piece)) break;
+    if (watching && scan.push(piece)) {
+      // A complete block within what has arrived is the block ASYNC_LOAD finds in the whole page, so
+      // stopping here gives the same answer. When ASYNC_LOAD cannot read it (the list is not JSON),
+      // the answer depends on the rest of the page: read on to the end.
+      const html = parts.join('');
+      if (extractScriptTags(html) !== null) {
+        await reader.cancel().catch(() => {});
+        return html;
+      }
+      watching = false;
+    }
     if (bytes >= MAX_BYTES) break;
   }
   await reader.cancel().catch(() => {});
