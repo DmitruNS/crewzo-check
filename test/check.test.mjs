@@ -310,3 +310,25 @@ test('reading stops at 2 MB on a page without asyncLoad', async () => {
   assert.equal(r.status, 'not_shopify');
   assert.ok(pulled <= 2_200_000, String(pulled));
 });
+
+test('reader finds asyncLoad split between pieces and stops right after it', async () => {
+  const enc = new TextEncoder();
+  const pad = 'x'.repeat(70_000);
+  // An earlier mention of asyncLoad that isn't the loader, then the loader cut mid-name at every 7 bytes.
+  const page = `<html><script>window.x = 'asyncLoad';</script>${pad}${SHOP_PAGE}${'y'.repeat(1_500_000)}`;
+  for (const size of [7, 4096, 65_536]) {
+    let pulled = 0;
+    const bytes = enc.encode(page);
+    const body = new ReadableStream({
+      pull(c) {
+        if (pulled >= bytes.length) return c.close();
+        c.enqueue(bytes.subarray(pulled, pulled + size));
+        pulled += size;
+      },
+    });
+    const r = await check('store.com', network(async () => new Response(body, { status: 200 })));
+    assert.deepEqual([r.status, r.script_tags.length], ['ok', 2], String(size));
+    const end = page.indexOf(SHOP_PAGE) + SHOP_PAGE.length;
+    assert.ok(pulled < end + 2 * size + 65_536, `${size}: pulled ${pulled}`);
+  }
+});

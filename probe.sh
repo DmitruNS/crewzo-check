@@ -7,6 +7,21 @@ O='https://crewzo.dev'
 row() { printf '%-44s %s\n' "$1" "$2"; }
 code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
 body() { curl -s "$@"; }
+# One live check: HTTP code, size and curl exit code, then the parsed answer or the start of a non-JSON body.
+live() {
+  local resp rc meta out
+  resp=$(curl -s --max-time 30 -w $'\n__META__%{http_code} %{size_download}B' -H "Origin: $O" --get --data-urlencode "store=$1" "$B/check")
+  rc=$?
+  meta=${resp##*__META__}
+  out=$(printf '%s' "${resp%$'\n'__META__*}" | python3 -I -c 'import json,sys
+t=sys.stdin.read()
+try:
+  d=json.loads(t)
+except ValueError:
+  print("NOT JSON:", repr(t[:80])); sys.exit()
+print(d["status"],d.get("final_host",""),len(d.get("script_tags",[])),",".join(x["host"] for x in d.get("script_tags",[])))')
+  row "$1" "$meta curl=$rc $out"
+}
 
 echo "== CORS"
 row "no Origin" "$(code "$B/check?store=allbirds.com")"
@@ -25,7 +40,7 @@ done
 
 echo "== Live stores (each uses one of the 10 per minute)"
 for s in allbirds.com colourpop.com gymshark.com example.com nonexistent-store-zz9.com; do
-  row "$s" "$(body -H "Origin: $O" --get --data-urlencode "store=$s" "$B/check" | python3 -I -c 'import json,sys;d=json.load(sys.stdin);print(d["status"],d.get("final_host",""),len(d.get("script_tags",[])),",".join(t["host"] for t in d.get("script_tags",[])))')"
+  live "$s"
 done
 
 echo "== Cache (same store again)"
@@ -40,5 +55,5 @@ done
 echo "== Allowlist (after 61 s, so the limit is fresh; expect not_shopify, then ok for the myshopify.com store)"
 sleep 61
 for s in 127.0.0.1.nip.io 169.254.169.254.nip.io 10.0.0.1.nip.io localtest.me www.gymshark.com weareallbirds.myshopify.com; do
-  row "$s" "$(body -H "Origin: $O" --get --data-urlencode "store=$s" "$B/check" | python3 -I -c 'import json,sys;d=json.load(sys.stdin);print(d["status"],d.get("final_host",""),len(d.get("script_tags",[])))')"
+  live "$s"
 done
