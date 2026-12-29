@@ -46,7 +46,7 @@ Nothing is written anywhere: no database, no logs of its own (Workers observabil
 ## Limits
 
 - A browser shows the answer only to pages on `https://crewzo.dev` (`Access-Control-Allow-Origin: https://crewzo.dev`). A request without that `Origin` header gets `403`. Any HTTP client can send that header, so the per-IP limit below is what protects the Worker from bulk use.
-- 10 checks per minute from one IP address, counted per Cloudflare location. Above that the answer is `429` with `Retry-After: 60`.
+- About 10 checks per minute from one IP address; Cloudflare counts per location and the count is approximate, so a few more can pass. Above it the answer is `429` with `Retry-After: 60`.
 - Only a public host name is accepted: no IP addresses in any spelling (`127.0.0.1`, `0x7f.1`, `2130706433`, `[::1]`), ports, user names, `localhost` or names under `local`, `internal`, `lan`, `home`, `test`, `invalid`, `example`, `onion`. The request always goes to `https://`.
 - At most 3 redirects, each to a public host over `https` without a port that resolves to Shopify.
 - The page is read until the script tag list is found, and never more than 2 MB. Each request to the store times out after 10 seconds.

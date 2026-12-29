@@ -1,6 +1,6 @@
 #!/bin/bash
 # Usage: probe.sh <base url>   e.g. probe.sh http://127.0.0.1:8787
-# Checks CORS, SSRF input rules, live stores, cache, the per-IP limit (10 per 60 s)
+# Checks CORS, SSRF input rules, live stores, cache, the per-IP limit (about 10 per 60 s, approximate)
 # and, after a 61 s pause for the limit, the Shopify address allowlist.
 B=${1:?base url}
 O='https://crewzo.dev'
@@ -32,7 +32,7 @@ echo "== Cache (same store again)"
 row "allbirds.com, X-Check-Cache" "$(curl -s -D - -o /dev/null -H "Origin: $O" "$B/check?store=allbirds.com" | grep -i '^x-check-cache' | tr -d '\r')"
 row "https://ALLBIRDS.com/x, X-Check-Cache" "$(curl -s -D - -o /dev/null -H "Origin: $O" --get --data-urlencode 'store=https://ALLBIRDS.com/x' "$B/check" | grep -i '^x-check-cache' | tr -d '\r')"
 
-echo "== Limit (10 per 60 s per IP; 7 used above, so the 4th extra is the 11th)"
+echo "== Limit (about 10 per 60 s per IP; 7 used above, so the 4th extra is the 11th. Cloudflare counts per location and the count is approximate, so a few more can pass: 429 on the 11th is not guaranteed)"
 for i in 1 2 3 4; do
   row "extra request $i" "$(code -H "Origin: $O" "$B/check?store=allbirds.com")"
 done
