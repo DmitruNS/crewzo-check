@@ -105,17 +105,86 @@ export function classify(html) {
   return { status: 'ok', script_tags: [] };
 }
 
+const LOADER_START = /function\s+asyncLoad\s*\(\s*\)\s*\{/;
+const LOADER_URLS = /var\s+urls\s*=\s*\[/;
+const LOADER_END = /\]\s*;/;
+// ASYNC_LOAD allows up to 400 characters between the loader's "{" and "var urls"; a little more for the
+// whitespace around "=" and "[". Past that a "function asyncLoad() {" is not the loader.
+const LOADER_HEAD = 460;
+const OVERLAP = 64;
+
+/**
+ * Tells while the page is still arriving whether the asyncLoad block is complete, so reading can stop.
+ * Each piece is looked at once (plus a 64-character overlap with the previous one), and the page is
+ * never searched as a whole: searching a string grown with `+=` makes V8 copy all of it on every
+ * search. Three steps: the start of the loader, then "var urls = [" within its first 460 characters
+ * (a false start is dropped and the search goes on after it), then the "];" that closes the list.
+ * `scanned` counts the characters searched, so tests can check that the work stays linear.
+ */
+export class LoaderScan {
+  constructor() {
+    this.state = 'start';
+    this.carry = '';
+    this.head = '';
+    this.scanned = 0;
+  }
+
+  /** Feeds the next decoded piece; true once the block is complete. */
+  push(piece) {
+    if (this.state === 'found') return true;
+    let text = this.carry + piece;
+    this.carry = '';
+    for (;;) {
+      if (this.state === 'start') {
+        const m = LOADER_START.exec(text);
+        if (!m) {
+          this.scanned += text.length;
+          this.carry = text.slice(-OVERLAP);
+          return false;
+        }
+        this.scanned += m.index + m[0].length;
+        this.state = 'urls';
+        this.head = '';
+        text = text.slice(m.index + m[0].length);
+      }
+      if (this.state === 'urls') {
+        this.head += text;
+        const window = this.head.slice(0, LOADER_HEAD);
+        this.scanned += window.length;
+        const u = LOADER_URLS.exec(window);
+        if (u) {
+          this.state = 'end';
+          text = this.head.slice(u.index + u[0].length);
+          this.head = '';
+        } else if (this.head.length >= LOADER_HEAD) {
+          // Not the loader: look for the next start in what came after it.
+          this.state = 'start';
+          text = this.head;
+          this.head = '';
+          continue;
+        } else {
+          return false;
+        }
+      }
+      if (this.state === 'end') {
+        this.scanned += text.length;
+        if (LOADER_END.test(text)) {
+          this.state = 'found';
+          return true;
+        }
+        this.carry = text.slice(-OVERLAP);
+        return false;
+      }
+    }
+  }
+}
+
 async function readUntilFound(response) {
   if (!response.body) return '';
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
-  // The page is kept as decoded pieces and joined once at the end. Searching a string that grows by
-  // `+=` makes V8 copy the whole page on every search, which cost ~17 ms of CPU on a 1.2 MB page.
-  // Each new piece is searched for "asyncLoad" on its own (with a short overlap for a name split
-  // between pieces); once found, only the text from there on is matched against ASYNC_LOAD.
+  const scan = new LoaderScan();
   const parts = [];
-  let carry = '';
-  let block = null;
   let bytes = 0;
   for (;;) {
     const { done, value } = await reader.read();
@@ -123,15 +192,7 @@ async function readUntilFound(response) {
     bytes += value.byteLength;
     const piece = decoder.decode(value, { stream: true });
     parts.push(piece);
-    if (block === null) {
-      const window = carry + piece;
-      const at = window.indexOf('asyncLoad');
-      if (at === -1) carry = window.slice(-16);
-      else block = window.slice(Math.max(0, at - 64));
-    } else {
-      block += piece;
-    }
-    if (block !== null && ASYNC_LOAD.test(block)) break;
+    if (scan.push(piece)) break;
     if (bytes >= MAX_BYTES) break;
   }
   await reader.cancel().catch(() => {});

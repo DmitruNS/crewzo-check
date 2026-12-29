@@ -9,6 +9,7 @@ import {
   handle,
   isPrivateAddress,
   isShopifyAddress,
+  LoaderScan,
   shopifyHostCheck,
   ALLOWED_ORIGIN,
   DOH_URL,
@@ -311,11 +312,17 @@ test('reading stops at 2 MB on a page without asyncLoad', async () => {
   assert.ok(pulled <= 2_200_000, String(pulled));
 });
 
-test('reader finds asyncLoad split between pieces and stops right after it', async () => {
+// Before the loader: a bare mention, and a "function asyncLoad() {" that isn't followed by "var urls".
+const EARLY = `<script>window.x = 'asyncLoad'; function asyncLoad() { return 1; } ${'z'.repeat(500)}</script>`;
+const piecesOf = (text, size) => {
+  const out = [];
+  for (let i = 0; i < text.length; i += size) out.push(text.slice(i, i + size));
+  return out;
+};
+
+test('reader finds the loader after early mentions, split at any piece size, and stops right after it', async () => {
   const enc = new TextEncoder();
-  const pad = 'x'.repeat(70_000);
-  // An earlier mention of asyncLoad that isn't the loader, then the loader cut mid-name at every 7 bytes.
-  const page = `<html><script>window.x = 'asyncLoad';</script>${pad}${SHOP_PAGE}${'y'.repeat(1_500_000)}`;
+  const page = `<html>${EARLY}${'x'.repeat(70_000)}${SHOP_PAGE}${'y'.repeat(1_500_000)}`;
   for (const size of [7, 4096, 65_536]) {
     let pulled = 0;
     const bytes = enc.encode(page);
@@ -329,6 +336,24 @@ test('reader finds asyncLoad split between pieces and stops right after it', asy
     const r = await check('store.com', network(async () => new Response(body, { status: 200 })));
     assert.deepEqual([r.status, r.script_tags.length], ['ok', 2], String(size));
     const end = page.indexOf(SHOP_PAGE) + SHOP_PAGE.length;
-    assert.ok(pulled < end + 2 * size + 65_536, `${size}: pulled ${pulled}`);
+    assert.ok(pulled < end + 2 * size, `${size}: pulled ${pulled} of ${page.length}, block ends at ${end}`);
   }
+});
+
+test('LoaderScan looks at each character a bounded number of times, whatever comes before the loader', () => {
+  // 2 000 bare mentions and false starts spread over 1.5 MB, then the loader at the very end.
+  const filler = (EARLY + 'q'.repeat(150)).repeat(2_000);
+  const page = filler + 'w'.repeat(1_500_000 - filler.length) + SHOP_PAGE;
+  for (const size of [16_384, 65_536]) {
+    const scan = new LoaderScan();
+    let done = false;
+    for (const piece of piecesOf(page, size)) if ((done = scan.push(piece))) break;
+    assert.equal(done, true, String(size));
+    assert.ok(scan.scanned <= 2 * page.length, `${size}: scanned ${scan.scanned} for ${page.length}`);
+  }
+  // No loader at all: every piece is searched once, plus the overlap.
+  const none = new LoaderScan();
+  const plain = 'a'.repeat(1_000_000);
+  for (const piece of piecesOf(plain, 16_384)) assert.equal(none.push(piece), false);
+  assert.ok(none.scanned <= plain.length + 64 * 62, String(none.scanned));
 });
