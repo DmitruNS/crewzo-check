@@ -1,0 +1,11 @@
+{
+  "name": "crewzo-check",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": { "enabled": false },
+  "ratelimits": [
+    { "name": "RATE_LIMITER", "namespace_id": "6260", "simple": { "limit": 10, "period": 60 } }
+  ]
+}
